@@ -125,6 +125,7 @@ async function streamFromOpenAI(systemPrompt, userPrompt, env) {
         model,
         temperature,
         stream: true,
+        max_tokens: 1600,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -216,20 +217,64 @@ export default {
       });
     }
 
-    if (request.method === 'POST' && url.pathname === '/api/debate') {
-      return handleDebate(request, env);
-    }
-
-    if (request.method === 'POST' && url.pathname === '/api/synthesize') {
-      return handleSynthesize(request, env);
+    if (request.method === 'POST' && ['/api/debate', '/api/synthesize'].includes(url.pathname)) {
+      const parsed = await readBoundedBody(request);
+      if (parsed instanceof Response) return parsed;
+      if (!validPayload(parsed, url.pathname)) return new Response('Invalid input', { status: 400 });
+      const ip = request.headers.get('CF-Connecting-IP');
+      if (!ip || !env.RATE_LIMITER || !env.OPENAI_API_KEY) {
+        return new Response('Service unavailable', { status: 503 });
+      }
+      try {
+        const { success } = await env.RATE_LIMITER.limit({ key: `inquiring-agents:${ip}` });
+        if (!success) return new Response('Try again later', { status: 429, headers: { 'Retry-After': '60' } });
+      } catch { return new Response('Service unavailable', { status: 503 }); }
+      return url.pathname === '/api/debate' ? handleDebate(parsed, env) : handleSynthesize(parsed, env);
     }
 
     return new Response('Not Found', { status: 404 });
   },
 };
 
-async function handleDebate(request, env) {
-  const { philosopher, round, topic, priorRoundPositions, sameRoundPositionsSoFar, injections } = await request.json();
+async function readBoundedBody(request) {
+  try {
+    const reader = request.body?.getReader();
+    if (!reader) return new Response('Missing body', { status: 400 });
+    const chunks = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 65536) { await reader.cancel(); return new Response('Request too large', { status: 413 }); }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch { return new Response('Invalid JSON', { status: 400 }); }
+}
+
+function validPositions(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([key, text]) => PHILOSOPHER_ORDER.includes(key) &&
+      typeof text === 'string' && text.length <= 4000);
+}
+
+function validPayload(body, path) {
+  if (!body || typeof body.topic !== 'string' || !body.topic.trim() || body.topic.length > 200) return false;
+  if (path === '/api/synthesize') {
+    return body.positions && ['round0', 'round1', 'round2'].every(k => validPositions(body.positions[k]));
+  }
+  return PHILOSOPHER_ORDER.includes(body.philosopher) && [0, 1, 2].includes(body.round) &&
+    validPositions(body.priorRoundPositions ?? {}) && validPositions(body.sameRoundPositionsSoFar ?? {}) &&
+    Array.isArray(body.injections ?? []) && (body.injections ?? []).length <= 5 &&
+    (body.injections ?? []).every(x => typeof x === 'string' && x.length <= 300);
+}
+
+async function handleDebate(body, env) {
+  const { philosopher, round, topic, priorRoundPositions, sameRoundPositionsSoFar, injections } = body;
   if (!PHILOSOPHERS[philosopher]) {
     return new Response(JSON.stringify({ error: 'unknown philosopher' }), { status: 400 });
   }
@@ -245,8 +290,8 @@ async function handleDebate(request, env) {
   return streamFromOpenAI(systemPrompt, userPrompt, env);
 }
 
-async function handleSynthesize(request, env) {
-  const { positions, topic } = await request.json();
+async function handleSynthesize(body, env) {
+  const { positions, topic } = body;
   const userPrompt = buildSynthesisPrompt(topic, positions);
   return streamFromOpenAI(COORDINATOR_SYSTEM_PROMPT, userPrompt, env);
 }

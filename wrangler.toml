@@ -1,6 +1,7 @@
 name = "inquiring-agents"
 main = "src/worker.js"
 compatibility_date = "2024-01-01"
+workers_dev = false
 
 routes = [
   { pattern = "inquiring-agents.illinihunt.org/*", zone_name = "illinihunt.org" }
@@ -9,3 +10,10 @@ routes = [
 [vars]
 OPENAI_MODEL = "gpt-4o"
 OPENAI_TEMPERATURE = "0.7"
+
+# Rate Limiting binding (Wrangler 3 compatible syntax).
+[[unsafe.bindings]]
+name = "RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "2026111501"
+simple = { limit = 20, period = 60 }
